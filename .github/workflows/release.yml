@@ -32,16 +32,22 @@ jobs:
       - name: Fetch bundled offline models (DeepFilterNet3 + IRCAM HRIR)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path models | Out-Null
-          Invoke-WebRequest -Uri "https://huggingface.co/archgod94/tellcue-models/resolve/main/deepfilternet3.onnx" -OutFile "models/deepfilternet3.onnx"
-          Invoke-WebRequest -Uri "https://github.com/mrDIMAS/hrir_sphere_builder/raw/master/hrtf_base/IRCAM/IRC_1002_C.bin" -OutFile "models/IRC_1002_C.bin"
+          $cargoToml = Get-ChildItem -Depth 3 -Filter "Cargo.toml" | Where-Object { (Get-Content $_.FullName -Raw) -match "\[workspace\]" } | Select-Object -First 1
+          $projDir = if ($cargoToml) { $cargoToml.DirectoryName } else { (Get-Location).Path }
+          $modelsDir = Join-Path $projDir "models"
+          New-Item -ItemType Directory -Force -Path $modelsDir | Out-Null
+          Invoke-WebRequest -Uri "https://huggingface.co/archgod94/tellcue-models/resolve/main/deepfilternet3.onnx" -OutFile (Join-Path $modelsDir "deepfilternet3.onnx")
+          Invoke-WebRequest -Uri "https://github.com/mrDIMAS/hrir_sphere_builder/raw/master/hrtf_base/IRCAM/IRC_1002_C.bin" -OutFile (Join-Path $modelsDir "IRC_1002_C.bin")
 
       - name: Install Inno Setup 6
         run: choco install innosetup -y
 
       - name: Run Tests, Build Release & Generate Windows Setup
         shell: pwsh
-        run: ./build_release_and_setup.ps1
+        run: |
+          $script = Get-ChildItem -Depth 3 -Filter "build_release_and_setup.ps1" | Select-Object -First 1
+          if (-not $script) { throw "build_release_and_setup.ps1 not found." }
+          & $script.FullName
 
       - name: Upload Windows Artifacts
         uses: actions/upload-artifact@v4
@@ -75,29 +81,37 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace unit tests
-        run: cargo test --workspace
-
-      - name: Build release binary
-        run: cargo build --workspace --release
+      - name: Locate Rust Project & Run Tests + Release Build
+        run: |
+          CARGO_TOML="$(grep -rl '\[workspace\]' --include='Cargo.toml' . | head -n 1)"
+          if [ -z "${CARGO_TOML}" ]; then
+            CARGO_TOML="$(find . -maxdepth 3 -name 'Cargo.toml' | head -n 1)"
+          fi
+          PROJ_DIR="$(cd "$(dirname "${CARGO_TOML}")" && pwd)"
+          echo "PROJ_DIR=${PROJ_DIR}" >> "$GITHUB_ENV"
+          cd "${PROJ_DIR}"
+          cargo test --workspace
+          cargo build --workspace --release
 
       - name: Fetch bundled offline models (DeepFilterNet3 + IRCAM HRIR)
         run: |
-          mkdir -p models
-          curl -fL -o models/deepfilternet3.onnx \
+          mkdir -p "${PROJ_DIR}/models"
+          curl -fL -o "${PROJ_DIR}/models/deepfilternet3.onnx" \
             "https://huggingface.co/archgod94/tellcue-models/resolve/main/deepfilternet3.onnx"
-          curl -fL -o models/IRC_1002_C.bin \
+          curl -fL -o "${PROJ_DIR}/models/IRC_1002_C.bin" \
             "https://github.com/mrDIMAS/hrir_sphere_builder/raw/master/hrtf_base/IRCAM/IRC_1002_C.bin"
 
       - name: Create Universal .tar.gz Bundle with install.sh
         run: |
-          mkdir -p dist/reviva-nexgen-atmosplayer-linux-x86_64/models
-          cp target/release/nexgen_desktop_rust dist/reviva-nexgen-atmosplayer-linux-x86_64/reviva-nexgen-atmosplayer
-          chmod +x dist/reviva-nexgen-atmosplayer-linux-x86_64/reviva-nexgen-atmosplayer
-          cp models/deepfilternet3.onnx models/IRC_1002_C.bin models/README.md dist/reviva-nexgen-atmosplayer-linux-x86_64/models/
-          cp assets/app_icon.png LICENSE TERMS_OF_USE.txt README.md dist/reviva-nexgen-atmosplayer-linux-x86_64/
+          cd "${PROJ_DIR}"
+          DIST_DIR="${GITHUB_WORKSPACE}/dist"
+          mkdir -p "${DIST_DIR}/reviva-nexgen-atmosplayer-linux-x86_64/models"
+          cp target/release/nexgen_desktop_rust "${DIST_DIR}/reviva-nexgen-atmosplayer-linux-x86_64/reviva-nexgen-atmosplayer"
+          chmod +x "${DIST_DIR}/reviva-nexgen-atmosplayer-linux-x86_64/reviva-nexgen-atmosplayer"
+          cp models/deepfilternet3.onnx models/IRC_1002_C.bin models/README.md "${DIST_DIR}/reviva-nexgen-atmosplayer-linux-x86_64/models/"
+          cp assets/app_icon.png LICENSE TERMS_OF_USE.txt README.md "${DIST_DIR}/reviva-nexgen-atmosplayer-linux-x86_64/"
 
-          cat << 'EOF' > dist/reviva-nexgen-atmosplayer-linux-x86_64/install.sh
+          cat << 'EOF' > "${DIST_DIR}/reviva-nexgen-atmosplayer-linux-x86_64/install.sh"
           #!/usr/bin/env bash
           set -euo pipefail
           PREFIX="${HOME}/.local"
@@ -123,12 +137,14 @@ jobs:
           echo "Installed Reviva NexGen AtmosPlayer to ${APP_DIR}"
           echo "Run with: reviva-nexgen-atmosplayer"
           EOF
-          chmod +x dist/reviva-nexgen-atmosplayer-linux-x86_64/install.sh
+          chmod +x "${DIST_DIR}/reviva-nexgen-atmosplayer-linux-x86_64/install.sh"
 
-          tar -C dist -czf dist/Reviva-NexGen-AtmosPlayer-Linux-x86_64.tar.gz reviva-nexgen-atmosplayer-linux-x86_64
+          tar -C "${DIST_DIR}" -czf "${DIST_DIR}/Reviva-NexGen-AtmosPlayer-Linux-x86_64.tar.gz" reviva-nexgen-atmosplayer-linux-x86_64
 
       - name: Build Universal .AppImage
         run: |
+          cd "${PROJ_DIR}"
+          DIST_DIR="${GITHUB_WORKSPACE}/dist"
           mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps AppDir/usr/bin/models
           cp target/release/nexgen_desktop_rust AppDir/usr/bin/reviva-nexgen-atmosplayer
           chmod +x AppDir/usr/bin/reviva-nexgen-atmosplayer
@@ -160,10 +176,12 @@ jobs:
             "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
           chmod +x appimagetool.AppImage
           ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run AppDir \
-            dist/Reviva-NexGen-AtmosPlayer-x86_64.AppImage
+            "${DIST_DIR}/Reviva-NexGen-AtmosPlayer-x86_64.AppImage"
 
       - name: Build Debian/Ubuntu .deb package
         run: |
+          cd "${PROJ_DIR}"
+          DIST_DIR="${GITHUB_WORKSPACE}/dist"
           PKG="deb_pkg/reviva-nexgen-atmosplayer_1.0.1_amd64"
           mkdir -p "${PKG}/DEBIAN" "${PKG}/opt/reviva-nexgen-atmosplayer/models" "${PKG}/usr/local/bin" \
                    "${PKG}/usr/share/applications" "${PKG}/usr/share/icons/hicolor/256x256/apps"
@@ -196,7 +214,7 @@ jobs:
           Description: Reviva NexGen AtmosPlayer - Audiophile DSD/PCM Player, Mastering DSP & AI Audio Restorer
           EOF
 
-          dpkg-deb --build "${PKG}" dist/Reviva-NexGen-AtmosPlayer_1.0.1_amd64.deb
+          dpkg-deb --build "${PKG}" "${DIST_DIR}/Reviva-NexGen-AtmosPlayer_1.0.1_amd64.deb"
 
       - name: Upload Linux Artifacts
         uses: actions/upload-artifact@v4
